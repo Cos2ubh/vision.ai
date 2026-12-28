@@ -358,6 +358,37 @@ function startSync(from = 0, videoId = run.vid) {
   ytChild = child
 }
 
+// ---------- live mode: a show that listens to whatever the laptop plays (tools/listen.py) ----------
+// The listener turns the laptop's own sound output (any player) into features on ws://127.0.0.1:8441; the
+// live show reads them. Before the show loads, shows/live/live.json gets the song: its title (Windows' media
+// controls, tools/now-playing.ps1) for the neon sign, a palette picked from the title, and how late the
+// speaker plays the sound (delayMs; "liveDelayMs" in .run/launcher.json, default 200 for a wireless speaker).
+const live = show => show?.music.source === 'live'
+const PALETTES = [['#7b61ff', '#19c3ff', '#ff4f9a'], ['#ff6b2c', '#ffd23f', '#e0115f'], ['#00f5d4', '#9b5de5', '#f15bb5'],
+  ['#c6ff00', '#00e5ff', '#ffffff'], ['#ff3864', '#2de2e6', '#f6019d'], ['#ffb000', '#ff4d00', '#7a00ff'], ['#4cc9f0', '#4361ee', '#f72585'],
+  ['#e9ff70', '#ff70a6', '#70d6ff'], ['#ff9f1c', '#2ec4b6', '#e71d36'], ['#b8f2e6', '#ffa69e', '#5e6472']]
+let listenChild = null
+async function nowPlaying() {
+  const out = await runProcess('now playing', 'powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'tools', 'now-playing.ps1')], 8000).catch(() => '{}')
+  try { return JSON.parse(out.trim().split(/\r?\n/).pop() || '{}') } catch { return {} }
+}
+async function writeLiveSong() {
+  const np = await nowPlaying(), cfg = readJson(path.join(root, '.run', 'launcher.json')) ?? {}
+  const title = (np.title || 'Live').slice(0, 80)
+  const h = createHash('sha1').update(title).digest()
+  const song = {title, artist: np.artist || '', colors: PALETTES[h[0] % PALETTES.length], delayMs: Number(cfg.liveDelayMs ?? 200)}
+  writeFileSync(path.join(root, 'shows', 'live', 'live.json'), JSON.stringify(song, null, 1))
+  return song
+}
+function startListener() {
+  if (listenChild) return
+  const child = spawn(PY, ['-I', path.join(root, 'tools', 'listen.py'), '--ws', '--quiet'], {cwd: root, windowsHide: true})
+  child.stderr.on('data', d => log('listen', String(d).trim().split(/\r?\n/).pop()))
+  child.on('exit', code => { if (listenChild === child) { listenChild = null; if (code) log('listen: stopped (' + code + ')') } })
+  listenChild = child
+}
+const stopListener = () => { if (listenChild) { const c = listenChild; listenChild = null; c.kill() } }
+
 // ---------- YouTube inside the launcher page ----------
 // The page that pressed Play hosts the player and reports its clock about 4 times a second. The bench
 // is kept on that clock like ytsync does: locked when the song plays, re-locked only on a real jump or
@@ -401,6 +432,7 @@ async function stopAll() {
   report = null
   resetSync()
   if (ytChild) { const c = ytChild; ytChild = null; c.kill() }
+  stopListener()
   for (const p of await watchPages().catch(() => [])) await p.evaluate(() => document.querySelector('video')?.pause()).catch(() => {})
   if ((await benchStatus())?.live) await command('stop').catch(() => {})
 }
@@ -460,16 +492,22 @@ async function play(id, client) {
     if (prep?.id === id) await prep.promise                               // it's being made ready right now: finish that
     else if (prep) prepSeq++                                              // something else: drop it
     if (token !== run.token) return
-    const wasReady = ready?.id === id && await stillReady(ready) ? ready : null
+    const wasReady = !live(show) && ready?.id === id && await stillReady(ready) ? ready : null
     await stopAll()
     step('Starting the show server')
     await ensureBench(token)
     const {active, standby} = slotsOf(await benchStatus())
     const slot = wasReady ? wasReady.slot : standby
     ready = null
+    if (live(show)) {
+      step('Listening to what this laptop plays')
+      const song = await writeLiveSong()
+      log('live:', song.title, song.artist ? '· ' + song.artist : '', '(delay ' + song.delayMs + ' ms)')
+      startListener()
+    }
     let page
     if (wasReady) page = await outputPage(slot)
-    if (!page) { step('Loading ' + show.title + ' on the latest scan'); page = await loadInto(slot, id, token) }
+    if (!page) { step(live(show) ? 'Loading the live show' : 'Loading ' + show.title + ' on the latest scan'); page = await loadInto(slot, id, token) }
     if (WINDOWED) await page.keyboard.press('Shift')                     // a trusted key unlocks audio
     else {
       step('Finding the projector')

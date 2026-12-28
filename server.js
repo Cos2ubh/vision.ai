@@ -87,7 +87,8 @@ async function serve(req, res, lan) {
   const host = lan ? phone.host : local
   const send = (code, body, type='application/json') => {
     res.writeHead(code, {'Content-Type':type, 'Cache-Control':'no-store',
-      'Content-Security-Policy':"default-src 'self'; connect-src 'self' ws://"+host+"; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+      // the live show also reads tools/listen.py's features on ws://127.0.0.1:8441 (this computer only, never the phone remote)
+      'Content-Security-Policy':"default-src 'self'; connect-src 'self' ws://"+host+(lan ? '' : ' ws://127.0.0.1:8441')+"; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
       'X-Content-Type-Options':'nosniff', 'Cross-Origin-Resource-Policy':'same-origin',
       'Permissions-Policy':lan ? 'camera=(), microphone=()' : 'microphone=()'})
     res.end(type === 'application/json' ? JSON.stringify(body) : body)
