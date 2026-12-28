@@ -1,6 +1,7 @@
 // A small lock for the YouTube tab (.run/yt-busy.json): which process is using it right now, a show's
 // sync (tools/ytsync.mjs) or a load / analysis (tools/yt.mjs), so one can't pull the tab from under
 // another. A holder that died without cleaning up doesn't count (its pid is checked).
+// Also the shared tab rules (analysis tabs, which watch tab a show uses) and a tiny DevTools client.
 import {readFileSync, writeFileSync, rmSync, mkdirSync, readdirSync} from 'node:fs'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -68,4 +69,74 @@ export async function isAnalysisPage(page) {
   if (!listed.length) return false
   const id = await targetIdOf(page)
   return !!id && listed.some(t => t.targetId === id)
+}
+// is this DevTools target ({targetId, url}) one of analyze-many's tabs?
+export const isAnalysisTarget = (t, listed = analysisTabs()) => isAnalysisTab(t.url) || listed.some(a => a.targetId === t.targetId)
+
+// ---------- which tab a show uses (yt.mjs, ytsync.mjs) ----------
+// the video id of a www.youtube.com watch URL, else null
+export const videoOf = url => { try { const u = new URL(url); return u.hostname === 'www.youtube.com' && u.pathname === '/watch' ? u.searchParams.get('v') : null } catch { return null } }
+export const isWatchUrl = url => String(url).startsWith('https://www.youtube.com/watch')
+// The watch tabs among DevTools page targets (in devtools().targets() order, the same as Playwright's pages): never
+// an analysis tab, and with a video id (env YT_VIDEO) only that video's tabs. The show's tab is the first one.
+export function watchTargets(targets, video = process.env.YT_VIDEO || null) {
+  const listed = analysisTabs()
+  return targets.filter(t => t.type === 'page' && isWatchUrl(t.url) && !isAnalysisTarget(t, listed) && (!video || videoOf(t.url) === video))
+}
+
+// ---------- a tiny DevTools client for the YouTube Chrome ----------
+// Loading Playwright alone takes 0.5-1 s per process; this connects in ~30 ms. One browser connection with flat
+// sessions: tab(targetId).ev(fn, arg) runs fn in the page like Playwright's page.evaluate (a returned promise is
+// awaited, it counts as a user gesture, a page error is thrown here, NaN / Infinity survive the trip).
+export async function devtools(url = process.env.YT_CDP ?? 'http://127.0.0.1:9334') {
+  const ver = await fetch(url + '/json/version', {signal: AbortSignal.timeout(3000)}).then(r => r.json())
+  const ws = new WebSocket(ver.webSocketDebuggerUrl), waiting = new Map()
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(Error('no DevTools connection to ' + url)) })
+  let id = 0, closed = false, auto = null
+  // The page targets in the order Playwright lists them (the launcher's youtubePage() takes the first): the order in
+  // which Chrome's browser-wide auto-attach announces them (not creation order), then tabs opened while connected.
+  // Target.getTargets lists them differently.
+  const order = [], sessions = new Map()
+  ws.onmessage = m => {
+    const msg = JSON.parse(m.data), w = msg.id && waiting.get(msg.id)
+    if (w) { waiting.delete(msg.id); clearTimeout(w.timer); msg.error ? w.rej(Error(msg.error.message)) : w.res(msg.result) }
+    else if (msg.method === 'Target.attachedToTarget' && !msg.sessionId && msg.params.targetInfo.type === 'page') {
+      const t = msg.params.targetInfo.targetId
+      if (!sessions.has(t)) order.push(t)
+      sessions.set(t, msg.params.sessionId)
+    } else if (msg.method === 'Target.detachedFromTarget' && !msg.sessionId) {
+      for (const [t, s] of sessions) if (s === msg.params.sessionId) { sessions.delete(t); order.splice(order.indexOf(t), 1) }
+    }
+  }
+  ws.onclose = () => { closed = true; for (const w of waiting.values()) { clearTimeout(w.timer); w.rej(Error('Chrome closed the DevTools connection')) } waiting.clear() }
+  const send = (method, params = {}, sessionId, ms = 15000) => closed ? Promise.reject(Error('Chrome is gone')) : new Promise((res, rej) => {
+    const i = ++id, timer = ms ? setTimeout(() => { waiting.delete(i); rej(Error(method + ' timed out')) }, ms) : null
+    waiting.set(i, {res, rej, timer})
+    ws.send(JSON.stringify({id: i, method, params, ...(sessionId ? {sessionId} : {})}))
+  })
+  const NUM = (k, v) => typeof v === 'number' && !Number.isFinite(v) ? {__num: String(v)} : v
+  // auto-attach as Playwright does, but never holding a new tab at start (no waitForDebuggerOnStart)
+  const attachAll = () => auto ??= send('Target.setAutoAttach', {autoAttach: true, waitForDebuggerOnStart: false, flatten: true})
+  async function targets() {
+    await attachAll()
+    const rank = t => { const i = order.indexOf(t.targetId); return i < 0 ? Infinity : i }
+    return (await send('Target.getTargets')).targetInfos.filter(t => t.type === 'page').sort((a, b) => rank(a) - rank(b))
+  }
+  async function tab(targetId) {
+    const sessionId = sessions.get(targetId) ?? (await send('Target.attachToTarget', {targetId, flatten: true})).sessionId
+    const S = (method, params, ms) => send(method, params, sessionId, ms)
+    const ev = async (fn, arg, ms) => {
+      const expression = `(async () => JSON.stringify(await (${fn})(${arg === undefined ? '' : JSON.stringify(arg)}), ${NUM}))()`
+      const r = await S('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true, userGesture: true}, ms)
+      if (r.exceptionDetails) throw Error((r.exceptionDetails.exception?.description ?? r.exceptionDetails.text).split('\n')[0])
+      return r.result.value === undefined ? undefined : JSON.parse(r.result.value, (k, v) => v && typeof v === 'object' && '__num' in v ? Number(v.__num) : v)
+    }
+    return {targetId, sessionId, send: S, ev}
+  }
+  const close = () => new Promise(r => { if (closed) return r(); const t = setTimeout(r, 1500); ws.addEventListener('close', () => { clearTimeout(t); r() }); ws.close() })
+  // Node 24 on Windows aborts (a libuv assertion, exit 0xC0000409) on process.exit() or an uncaught error while this
+  // socket is open or just closed, so a tool ends early only through exit(): close, let it settle, then exit
+  const exit = async code => { await close(); await new Promise(r => setTimeout(r, 50)); process.exit(code) }
+  process.on('uncaughtException', error => { console.error((error?.stack ?? String(error)).split('\n')[0]); exit(1) })
+  return {send, tab, targets, close, exit}
 }
