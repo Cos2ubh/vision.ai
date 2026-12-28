@@ -3,6 +3,7 @@ import {readFileSync, mkdirSync, writeFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 import {Script} from 'node:vm'
 import {pathToFileURL} from 'node:url'
+import path from 'node:path'
 
 export const shell = `<!doctype html><html lang="en"><meta charset="utf-8">
 <link rel="icon" href="data:,"><title>vision.ai · Output</title>
@@ -10,7 +11,10 @@ export const shell = `<!doctype html><html lang="en"><meta charset="utf-8">
 canvas{position:absolute;inset:0;width:100vw;height:100vh}</style>
 <body><canvas id="show"></canvas>`
 
-export async function bundle(offline) {
+// dir: the folder holding the show's code. 'show' is the active copy; the launcher's second projector
+// slot loads the next show from 'show-b' while the current one plays (same depth, so its imports resolve alike).
+export async function bundle(offline, dir = 'show') {
+  if (!/^show(-b)?$/.test(dir)) throw Error('Unknown show folder ' + dir)
   const source = readFileSync('scene/layout.json')
   const layout = JSON.parse(source)
   let map = ''
@@ -35,11 +39,14 @@ export async function bundle(offline) {
     define: {__MAP__: JSON.stringify(map), __LAYOUT__: JSON.stringify(layout)},
     bundle: true, write: false, format: 'iife', minify: true, legalComments: 'inline',
     loader: {'.glsl':'text', '.mp3':'binary', '.wav':'binary', '.ogg':'binary'},
+    plugins: dir === 'show' ? [] : [{name: 'slot', setup(b) {
+      b.onResolve({filter: /^\.\.\/show\//}, a => ({path: path.resolve(a.resolveDir, '..', dir, a.path.slice(8))}))
+    }}],
     metafile: true
   })
   for (const file of Object.keys(result.metafile.inputs)) {
     if (file === "<define:__LAYOUT__>") continue
-    if (!/^(engine|show|effects|node_modules\/three)\//.test(file.replaceAll('\\', '/')))   // effects/: the shared effects library
+    if (!/^(engine|show|show-b|effects|node_modules\/three)\//.test(file.replaceAll('\\', '/')))   // effects/: the shared effects library
       throw Error('Unexpected input: ' + file)
   }
   return result.outputFiles[0].text

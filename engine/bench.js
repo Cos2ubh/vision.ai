@@ -5,10 +5,11 @@ const canvas = document.querySelector('#pattern')
 const ctx = canvas.getContext('2d')
 const pixels = () => [innerWidth,innerHeight].map(x => Math.round(x*devicePixelRatio))
 let view = 'black', screens, fault, socket, busy = false
+const slot = new URLSearchParams(location.search).get('slot') === 'b' ? 'b' : 'a'   // the launcher's second projector page
 function state() {
   const playback = status()
   return {
-    ...playback, ...cameraState(), view, screens,
+    ...playback, ...cameraState(), view, screens, slot,
     screen: [screen.width, screen.height], viewport:[innerWidth,innerHeight],
     dpr:devicePixelRatio, pixels:pixels(), projector:layout.projector,
     visible:!document.hidden, full:!!document.fullscreenElement,
@@ -70,7 +71,7 @@ async function run({action, value, wait, png, camera}) {
 
 async function boot() {
   await prepare().catch(fail)
-  socket = new WebSocket('ws://' + location.host + '/output')
+  socket = new WebSocket('ws://' + location.host + '/output' + (slot === 'b' ? '?slot=b' : ''))
   socket.onopen = () => report()
   socket.onclose = () => {
     off()

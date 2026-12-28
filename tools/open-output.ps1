@@ -1,5 +1,7 @@
 # Open the vision.ai output in its own Microsoft EDGE instance (separate profile, DevTools
 # port 9333) on the projector, closing any old output window first. Then run fullscreen.mjs.
+# A normal window, not an app window: the launcher keeps a second show loaded in a background tab of it,
+# and fullscreen hides the tab strip and address bar.
 # Why Edge: on this laptop Chrome can't open the webcam (NotReadable / "Permission
 # denied by system"), Edge opens it at 1920x1080@30. -Chrome switches back for testing.
 param([int]$X = 1920, [int]$Y = 0, [switch]$Chrome)
@@ -16,7 +18,7 @@ if ($Chrome) {
   $browserProfile = Join-Path $root '.run\edge-output-profile'
 }
 $browserArgs = @("--user-data-dir=`"$browserProfile`"", '--remote-debugging-port=9333', '--no-first-run',
-  '--no-default-browser-check', '--window-size=1280,720', '--app=http://127.0.0.1:8420/')
+  '--no-default-browser-check', '--window-size=1280,720', 'http://127.0.0.1:8420/')
 # Start-Process so this script doesn't block waiting for the browser to exit.
 Start-Process $exe -ArgumentList $browserArgs
 Start-Sleep -Seconds 4

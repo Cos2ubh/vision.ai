@@ -25,7 +25,10 @@ export function activeShow() {
     same(read(path.join(lib, n, f)), cur[i]) || (!cur[i] && !existsSync(path.join(lib, n, f))))) ?? null
 }
 
-export function useShow(name) {
+// slot 'b' fills show-b/ instead: the launcher's second projector page, which loads the next show while the
+// current one plays. It's a scratch copy (never edited by hand), with the room texture copied from show/.
+export function useShow(name, slot = 'a') {
+  if (slot === 'b') return useSlotB(name)
   if (!listShows().includes(name)) throw Error('no show called ' + name)
   mkdirSync(active, {recursive: true})
   const mine = readdirSync(active).filter(f => f !== ROOM && f !== 'README.md')
@@ -39,9 +42,24 @@ export function useShow(name) {
   const files = readdirSync(src).filter(f => !skip(f))
   for (const f of mine) rmSync(path.join(active, f), {recursive: true, force: true})
   for (const f of files) cpSync(path.join(src, f), path.join(active, f), {recursive: true})   // shows may have folders (parts/)
-  const code = files.filter(f => f.endsWith('.js')).map(f => readFileSync(path.join(active, f), 'utf8')).join('\n')
+  return {files, missing: missingIn(active, files)}
+}
+
+function missingIn(dir, files) {
+  const code = files.filter(f => f.endsWith('.js')).map(f => readFileSync(path.join(dir, f), 'utf8')).join('\n')
   const wanted = [...new Set([...code.matchAll(/from '\.\/([^']+)'/g)].map(m => m[1]))]
-  return {files, missing: wanted.filter(f => !existsSync(path.join(active, f)))}
+  return wanted.filter(f => !existsSync(path.join(dir, f)))
+}
+
+export const slotDir = path.join(root, 'show-b')
+function useSlotB(name) {
+  if (!listShows().includes(name)) throw Error('no show called ' + name)
+  rmSync(slotDir, {recursive: true, force: true})
+  mkdirSync(slotDir, {recursive: true})
+  const src = path.join(lib, name), files = readdirSync(src).filter(f => !skip(f))
+  for (const f of files) cpSync(path.join(src, f), path.join(slotDir, f), {recursive: true})
+  if (existsSync(path.join(active, ROOM))) cpSync(path.join(active, ROOM), path.join(slotDir, ROOM))
+  return {files, missing: missingIn(slotDir, files)}
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

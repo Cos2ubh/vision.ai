@@ -8,7 +8,7 @@ const {chromium} = require('playwright-core')
 
 const key = process.argv[2] ?? 'f'
 const browser = await chromium.connectOverCDP('http://127.0.0.1:9333')
-const page = browser.contexts().flatMap(c => c.pages()).find(p => p.url().startsWith('http://127.0.0.1:8420/') && !p.url().includes('remote'))
+const page = browser.contexts().flatMap(c => c.pages()).find(p => p.url().startsWith('http://127.0.0.1:8420/') && !p.url().includes('remote') && !p.url().includes('slot=b'))
 if (!page) { console.error('output tab not found'); process.exit(1) }
 await page.bringToFront()
 // Leave any stale fullscreen first (e.g. after the window was moved between displays).
