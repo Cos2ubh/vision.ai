@@ -9,6 +9,11 @@
 // Only the effects a recipe uses go into the shader, and each effect is compiled once: its cues run in a
 // loop over a range of cue slots whose bounds and surface masks are uniforms (an inlined copy per cue made
 // a 70-cue show take 25 s to compile). A show can bring its own effects: compose({..., fx: {name: {...}}}).
+// Live mode: compose({..., music: liveDrivers(...)}) plays from the live listener instead of song.json / drums.json
+// (no song needed); with no duration anywhere the show is endless (duration null) and a cue without "to" never ends.
+// The returned `cues` are the cues as they play: a live director may move their from / to / fades / intensity while
+// the show runs. recipe.slots ({fx: n}) then says how many cues of an effect can play at once (default: counted from
+// the cues' times).
 import * as T from 'three'
 import {catalog} from './catalog.js'
 import {modern} from './modern.js'
@@ -42,14 +47,14 @@ function textTexture(text) {
 
 const hex = c => { const n = parseInt(String(c).replace('#', ''), 16); return new T.Vector3((n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255) }
 
-export function compose({recipe, song, drums, features, layout, fx: own = {}}) {
+export function compose({recipe, song, drums, features, layout, fx: own = {}, music: given}) {
   const FX = {...catalog, ...modern, ...own}   // classic + modern + the show's own effects
   const room = boxes(layout)
   const ids = Object.fromEntries(Object.entries(room).map(([n, r]) => [n, r.id]))
   const NB = Math.max(1, ...layout.surfaces.map(s => s.id)) + 1
   const [W, H] = layout.projector ?? [1920, 1080]
-  const music = musicDrivers(song, drums)
-  const duration = recipe.duration ?? song.duration
+  const music = given ?? musicDrivers(song, drums)
+  const duration = recipe.duration ?? song?.duration ?? music.duration ?? null
 
   const resolve = on => {
     const list = [].concat(on ?? 'all')
@@ -64,7 +69,7 @@ export function compose({recipe, song, drums, features, layout, fx: own = {}}) {
     const params = keys.map((key, i) => c.params?.[key] ?? (Array.isArray(c.params) ? c.params[i] : undefined) ?? defaults[i])
     const colors = (c.colors ?? recipe.colors ?? ['#7dd3fc', '#a78bfa', '#f472b6']).slice(0, 3)
     while (colors.length < 3) colors.push(colors[colors.length - 1])
-    return {...c, on, src, params, colors, from: c.from ?? 0, to: c.to ?? duration, fadeIn: c.fadeIn ?? 1.5, fadeOut: c.fadeOut ?? 1.5, intensity: c.intensity ?? 1}
+    return {...c, on, src, params, colors, from: c.from ?? 0, to: c.to ?? duration ?? Infinity, fadeIn: c.fadeIn ?? 1.5, fadeOut: c.fadeOut ?? 1.5, intensity: c.intensity ?? 1}
   }).filter(c => c.on === 'all' || c.on.length)
   // Each effect gets as many call sites ("slots") as it ever has cues playing at once; every frame the CPU
   // puts the playing cues' indices into those slots (-1 = empty). So the shader holds an effect once or
@@ -74,7 +79,7 @@ export function compose({recipe, song, drums, features, layout, fx: own = {}}) {
     const ev = cues.filter(c => c.fx === n).flatMap(c => [[c.from, 1], [c.to, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1])
     let now = 0, most = 1
     for (const [, d] of ev) most = Math.max(most, now += d)
-    return Math.min(most, 6)
+    return Math.min(recipe.slots?.[n] ?? most, 6)
   })
   const slotAt = used.map((_, i) => slots.slice(0, i).reduce((a, b) => a + b, 0))
   const NS = Math.max(1, slots.reduce((a, b) => a + b, 0))
@@ -129,10 +134,20 @@ ${used.flatMap((n, i) => Array.from({length: slots[i]}, (_, j) =>
   return c / (1. + .12 * max(c.r, max(c.g, c.b)));   // soft knee so stacked cues don't clip flat
 }`
 
-  // fireworks: shells launched on strong kicks inside any fireworks cue
+  // fireworks: shells launched on strong kicks inside any fireworks cue. A song's analysis gives every kick up front;
+  // live drivers only know the latest, so live shells are added as the kicks come ([time, strength, serial number]).
   const fwCues = cues.filter(c => c.fx === 'fireworks')
-  const launches = music.kicks.filter(([t, s]) => s >= .65 && fwCues.some(c => t >= c.from && t < c.to))
+  const launches = music.live ? [] : music.kicks.filter(([t, s]) => s >= .65 && fwCues.some(c => t >= c.from && t < c.to))
     .filter((x, i, a) => i === 0 || x[0] - a[i - 1][0] > .5)
+  let kicksSeen = 0, shells = 0
+  const launchLive = (t, m) => {
+    if (m.kickN === kicksSeen) return
+    kicksSeen = m.kickN
+    const kt = t - m.kickAge, prev = launches[launches.length - 1]
+    if (m.kickS < .65 || !fwCues.some(c => kt >= c.from && kt < c.to) || (prev && kt - prev[0] <= .5)) return
+    launches.push([kt, m.kickS, shells++])
+    if (launches.length > 8) launches.shift()
+  }
   const rnd = n => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x) }
   const gates = m => ({energy: m.energy, low: m.low, mid: m.mid, high: m.high, beat: m.beat, kick: m.kick, snare: m.snare, hat: m.hat, vocal: m.vocal})
 
@@ -159,14 +174,16 @@ ${used.flatMap((n, i) => Array.from({length: slots[i]}, (_, j) =>
       for (let j = 0; j < slots[i]; j++) u.fxA.value[slotAt[i] + j] = j < on.length ? on[j] : -1
     })
     // up to 4 shells: the latest launches at or before t
+    if (music.live && fwCues.length) launchLive(t, m)
     let n = 0
     for (let i = launches.length - 1; i >= 0 && n < 4; i--) {
       const age = t - launches[i][0] - .6                 // .6 s rising, then the burst
       if (age < -.6) continue
       if (age > 3) break
-      u.fw.value[n++].set(200 + rnd(i) * (W - 400), 120 + rnd(i + 50) * H * .4, age, rnd(i + 99))
+      const j = launches[i][2] ?? i
+      u.fw.value[n++].set(200 + rnd(j) * (W - 400), 120 + rnd(j + 50) * H * .4, age, rnd(j + 99))
     }
     for (; n < 4; n++) u.fw.value[n].set(0, 0, 99, 0)
   }
-  return {title: recipe.title ?? 'Untitled', duration, seed: recipe.seed ?? 1, uniforms, frame, shader}
+  return {title: recipe.title ?? 'Untitled', duration, seed: recipe.seed ?? 1, uniforms, frame, shader, cues}
 }

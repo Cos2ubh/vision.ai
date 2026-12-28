@@ -1,0 +1,14 @@
+{
+  "order": 20,
+  "subtitle": "Whatever is playing",
+  "glyph": "●",
+  "tagline": "Any song, at once: the room listens and directs itself, the title glowing in neon, calm looks, builds and drops, a blackout on every stop and a hero solo.",
+  "colors": [
+    "#7b61ff",
+    "#19c3ff",
+    "#ff4f9a"
+  ],
+  "music": {
+    "source": "live"
+  }
+}

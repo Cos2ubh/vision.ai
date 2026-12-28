@@ -41,6 +41,23 @@ stretch of the song.
 4. Add the stage layer in `index.js` (see `shows/pink-lips/index.js`), check with `tools/glsl-check.mjs` and look at it with
    `SHOW_DIR=shows/<id> node tools/preview.mjs .run/sheet.png <seconds...>`.
 
+## Live mode
+
+A show can also play from whatever the laptop is playing, with no analysis beforehand: `tools/listen.py --ws` listens to
+the sound output (WASAPI loopback) and serves features at 60 Hz on ws://127.0.0.1:8441.
+
+- `core.js` `liveDrivers({url, delayMs})` has the same interface as `musicDrivers()` (`at(t)`, `energyAt`, `kicks`...), so
+  effects need no change. It reads each frame at "now - delayMs" (the speaker's output latency, ~150-300 ms over
+  Bluetooth), scales like the offline drivers, decays to 0 without frames and reconnects quietly. Tests can inject a
+  frame source and a clock instead of the socket.
+- `compose({..., music: liveDrivers(...)})` plays from it (no song needed). With no duration the show is endless and
+  cues without `to` never end. `compose()` returns its `cues`, so a live director can move their times while the
+  show runs; `recipe.slots` then sets how many cues of each effect can play at once. Fireworks launch on live kicks.
+- `shows/live/` is the live show: a real-time director (sections, looks, blackouts, drops, the hero solo, object
+  solos). See its `index.js` for the per-song `live.json`.
+- `node tools/live-feed.mjs <show-id>` replays a library show's analysis as live frames, on the socket (a stand-in for
+  listen.py) or into a show folder for headless checks (`--out <dir>`, then `SHOW_DIR=<dir> node tools/preview.mjs`).
+
 ## The effects
 
 ### Classic (`catalog.js`)

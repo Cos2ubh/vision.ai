@@ -62,6 +62,200 @@ export function musicDrivers(song, drums = {}) {
   }
 }
 
+// A quantile of the recent past that forgets slowly: a histogram whose newer entries weigh more (time constant tau s),
+// so it follows a song like musicDrivers' whole-song p95 does, without keeping the frames.
+function fading(bins, lo, hi, tau) {
+  const h = new Float64Array(bins)
+  let total = 0, w = 1, last = null
+  return {
+    add(v, sec) {
+      if (last !== null) w *= Math.exp(Math.min(50, Math.max(0, sec - last) / tau))
+      last = sec
+      if (w > 1e200) { for (let i = 0; i < bins; i++) h[i] /= w; total /= w; w = 1 }
+      h[Math.min(bins - 1, Math.max(0, Math.floor((v - lo) / (hi - lo) * bins)))] += w
+      total += w
+    },
+    q(p) {
+      let acc = 0
+      for (let i = 0; i < bins; i++) if ((acc += h[i]) >= total * p) return lo + (i + 1) / bins * (hi - lo)
+      return hi
+    },
+    count: () => total / w,                    // how many frames it holds, the old ones counting less
+    clear() { h.fill(0); total = 0; w = 1; last = null },
+  }
+}
+
+// Live mode: the same drivers as musicDrivers(), from whatever the laptop is playing, read from tools/listen.py
+// (its WebSocket, `listen.py --ws`). Each frame is stamped with the moment its sound left the audio engine
+// (hello.t0_epoch_ms + 1000 * t) and read at clock() - delayMs: the speaker plays that much later (Bluetooth ~150-300
+// ms), so the light lands with the sound. Values are interpolated between frames, scaled like musicDrivers (energy
+// from the loudness over its p95 of the last minute or two, flux and bands over their p95), and the hits get the same
+// envelopes. The beat only counts while the listener's tempo confidence is high; below that, `beat` follows the kicks.
+// Not seek-safe: at(t) is always "now" (t only places the hits on the show's clock). Without frames (no listener,
+// the listener restarting, the end of the music) everything decays to 0, and the socket quietly reconnects.
+//   url      the listener's WebSocket
+//   delayMs  how long after the engine the sound is heard (0: draw the newest frame)
+//   source   for tests: (push) => stop?, pushes the listener's messages (objects or JSON lines) instead of a socket
+//   clock    for tests: (t) => ms on the frames' clock; default Date.now(); a replay tied to the show: t => t * 1000
+// Extras next to musicDrivers' fields: rms (raw loudness), onset, tempo, conf, kickN (kicks so far), fresh (1 while
+// frames arrive), and status() / setDelay(ms) / close().
+export function liveDrivers({url = 'ws://127.0.0.1:8441', delayMs = 0, source, clock} = {}) {
+  const now = clock ?? (() => Date.now())
+  const wall = !clock                                   // frames on this machine's clock: stamps can be sanity-checked
+  const NB = 24, TAU = 90
+  let delay = Number(delayMs) || 0
+  let t0 = null, corr = 0, hold = 0, hello = null       // the listener's clock start, a re-keying, its own --delay-ms
+  let queue = [], qi = 0, last = -Infinity, frames = 0  // frames not yet due, oldest first: {ms, f}
+  let cur = null                                        // the newest frame that is due
+  const hits = {kick: [], snare: [], hat: [], onset: []}   // [seconds on the frames' clock, strength], the last 2 s
+  let kickN = 0
+  const qRms = fading(160, -4, 0, TAU), qFlux = fading(50, 0, 1, TAU), qBands = Array.from({length: NB}, () => fading(50, 0, 1, TAU))
+  const ref = {rms: 1, flux: 1, bands: new Array(NB).fill(1)}
+  let refAt = -Infinity, beatN = 0, readLast = null, tLast = 0, cached = null
+
+  function consume(e) {
+    const f = e.f, sec = e.ms / 1000
+    for (const k of ['kick', 'snare', 'hat', 'onset']) {
+      const list = hits[k]
+      if (f[k] > 0) { list.push([sec, Math.min(1, f[k])]); if (k === 'kick') kickN++ }
+      while (list.length && sec - list[0][0] > 2) list.shift()
+    }
+    if (f.rms > 1e-4) {                                 // sound (silence would pull the references down)
+      qRms.add(Math.log10(f.rms), sec)
+      qFlux.add(f.flux ?? 0, sec)
+      for (let i = 0; i < NB; i++) qBands[i].add(f.bands?.[i] ?? 0, sec)
+      if (sec - refAt > .25 && qRms.count() > 30) {
+        refAt = sec
+        ref.rms = Math.max(2e-4, 10 ** qRms.q(.95))
+        ref.flux = Math.max(.25, qFlux.q(.95))
+        for (let i = 0; i < NB; i++) ref.bands[i] = Math.max(.25, qBands[i].q(.95))
+      }
+    }
+    cur = e
+  }
+  function reset() {
+    for (const k in hits) hits[k] = []
+    cur = null; cached = null; refAt = -Infinity
+  }
+  function receive(msg) {
+    if (typeof msg === 'string') {
+      for (const line of msg.split('\n')) {
+        if (!line.trim()) continue
+        let o
+        try { o = JSON.parse(line) } catch { continue }
+        receive(o)
+      }
+      return
+    }
+    if (!msg || typeof msg !== 'object') return
+    if (msg.hello) {
+      hello = msg.hello; t0 = Number(hello.t0_epoch_ms); hold = Number(hello.delay_ms) || 0; corr = 0
+      return
+    }
+    if (t0 === null || !Number.isFinite(t0) || !Number.isFinite(msg.t)) return
+    let ms = t0 + 1000 * msg.t + corr
+    if (wall) {                                         // the clocks disagree (a time change): stamp it on arrival
+      const lag = Date.now() - ms
+      if (lag < -250 || lag > 5000 + hold) { corr += lag - 40 - hold; ms = t0 + 1000 * msg.t + corr }
+    }
+    if (ms <= last) {
+      if (ms > last - 2000) return                      // a repeat
+      queue = []; qi = 0                                // far back: a new listener on a new clock; start over
+    }
+    last = ms
+    queue.push({ms, f: msg})
+    frames++
+    if (wall && queue.length - qi > 1800) consume(queue[qi++])   // nobody drawing (a hidden page): keep 30 s at most
+    if (qi > 512) { queue = queue.slice(qi); qi = 0 }
+  }
+
+  // the WebSocket, or the injected source
+  let socket = null, retry = 0, timer = null, stopped = false, stop = null
+  const later = () => { if (!stopped && !timer) timer = setTimeout(() => { timer = null; connect() }, Math.min(3000, 400 * 2 ** retry++)) }
+  function connect() {
+    if (stopped || typeof WebSocket === 'undefined') return
+    let ws
+    try { ws = new WebSocket(url) } catch { return later() }
+    socket = ws
+    ws.onopen = () => { retry = 0 }
+    ws.onmessage = e => receive(typeof e.data === 'string' ? e.data : '')
+    ws.onerror = () => {}                               // a close follows
+    ws.onclose = () => { if (socket === ws) socket = null; later() }
+  }
+  if (source) stop = source(receive) ?? null
+  else connect()
+
+  const lastOf = list => list.length ? list[list.length - 1] : null
+  const hitEnv = (list, s, k, minS = 0) => {
+    let best = 0
+    for (let i = list.length - 1; i >= 0 && s - list[i][0] < 1; i--) if (list[i][1] >= minS && list[i][0] <= s) best = Math.max(best, Math.exp(-(s - list[i][0]) * k) * list[i][1])
+    return best
+  }
+  const zero = {energy: 0, flux: 0, low: 0, mid: 0, high: 0, bands: new Array(NB).fill(0), beat: 0, phase: 0, beatN: 0, kick: 0, snare: 0,
+    hat: 0, big: 0, kickAge: 99, kickS: 0, vocal: 0, rms: 0, onset: 0, tempo: 0, conf: 0, kickN: 0, fresh: 0}
+
+  function at(t) {
+    const read = now(t) - delay
+    if (cached && cached.read === read) return cached.m
+    if (readLast !== null && read < readLast - 2000) reset()   // the clock went back (a replay seeked back)
+    while (qi < queue.length && queue[qi].ms <= read) consume(queue[qi++])
+    const dt = readLast === null ? 0 : Math.min(.25, Math.max(0, (read - readLast) / 1000))
+    readLast = read; tLast = t
+    if (!cur) { cached = {read, m: {...zero, beatN}}; return cached.m }
+    const a = cur.f, next = queue[qi], b = next?.f
+    const x = b ? clamp01((read - cur.ms) / Math.max(1, next.ms - cur.ms)) : 0
+    const lerp = k => b ? (a[k] ?? 0) + ((b[k] ?? 0) - (a[k] ?? 0)) * x : (a[k] ?? 0)
+    const age = read - cur.ms
+    const fresh = b || age <= 250 + hold ? 1 : Math.exp(-(age - 250 - hold) / 350)
+    const s = read / 1000
+    const rms = lerp('rms') * fresh
+    const energy = clamp01(qRms.count() > 30 ? rms / ref.rms : lerp('energy') * fresh)
+    const flux = clamp01(lerp('flux') / ref.flux) * fresh
+    const bands = Array.from({length: NB}, (_, i) => {
+      const v = b ? (a.bands?.[i] ?? 0) + ((b.bands?.[i] ?? 0) - (a.bands?.[i] ?? 0)) * x : (a.bands?.[i] ?? 0)
+      return clamp01(v / ref.bands[i]) * fresh
+    })
+    const avg = (i, j) => bands.slice(i, j).reduce((p, q) => p + q, 0) / (j - i)
+    // the beat: a running count at the listener's tempo (2 a second until there is one), pulled onto its phase
+    const conf = clamp01(a.conf ?? 0) * fresh, g = smooth((conf - .3) / .3), tempo = a.tempo > 30 ? a.tempo : 0
+    let ph = a.phase ?? 0
+    if (b) { let pb = b.phase ?? 0; if (pb < ph - .5) pb += 1; ph = (ph + (pb - ph) * x) % 1 }
+    const bps = tempo ? tempo / 60 : 2
+    beatN += dt * bps
+    if (g > 0 && tempo) {
+      let err = ph - (beatN - Math.floor(beatN))
+      err -= Math.round(err)
+      beatN += Math.max(-dt * bps * .8, err * Math.min(1, dt * 6) * g)
+    }
+    const frac = beatN - Math.floor(beatN)
+    const kick = hitEnv(hits.kick, s, 9), lk = lastOf(hits.kick)
+    const m = {
+      energy, flux, low: avg(0, 5), mid: avg(6, 14), high: avg(16, NB), bands,
+      beat: g * Math.exp(-frac * 5) * fresh + (1 - g) * kick, phase: frac, beatN,
+      kick, snare: hitEnv(hits.snare, s, 10), hat: hitEnv(hits.hat, s, 20), big: hitEnv(hits.kick, s, 6, .65),
+      kickAge: lk ? s - lk[0] : 99, kickS: lk ? lk[1] : 0,
+      vocal: clamp01(lerp('vocal')) * fresh,
+      rms, onset: hitEnv(hits.onset, s, 8), tempo, conf, kickN, fresh,
+    }
+    cached = {read, m}
+    return m
+  }
+
+  return {
+    live: true, duration: null, sections: [],
+    // the last hits on the show's clock, as musicDrivers lists them (only the last 2 s are known)
+    get kicks() { const off = tLast - (readLast ?? 0) / 1000; return hits.kick.map(([s, v]) => [s + off, v]) },
+    get snares() { const off = tLast - (readLast ?? 0) / 1000; return hits.snare.map(([s, v]) => [s + off, v]) },
+    get hats() { const off = tLast - (readLast ?? 0) / 1000; return hits.hat.map(([s, v]) => [s + off, v]) },
+    energyAt: t => at(t).energy,
+    at,
+    setDelay(ms) { delay = Number(ms) || 0 },
+    status: () => ({connected: source ? true : socket?.readyState === 1, frames, delayMs: delay, device: hello?.device ?? null,
+      age: cur && readLast !== null ? readLast - cur.ms : null}),
+    close() { stopped = true; clearTimeout(timer); try { socket?.close() } catch {} ; stop?.() },
+  }
+}
+
 // The room's appearance texture from tools/features.py (per scan; kept local in show/features.js).
 export function roomTexture(F) {
   const tex = new T.DataTexture(new Uint8Array(F.width * F.height * 4), F.width, F.height, T.RGBAFormat)
